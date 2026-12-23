@@ -2,6 +2,11 @@ const express = require("express");
 const { addonBuilder, getRouter } = require("stremio-addon-sdk");
 const axios = require("axios");
 
+const CINEMETA_BASE = "https://strem.io";
+const OPENSUB_BASE = "https://strem.io";
+const FLICX_BASE = "https://fli.cx";
+const VIDSRC_BASE = "https://vidsrc.xyz";
+
 const GENRES = [
   "Action", "Adventure", "Animation", "Biography",
   "Comedy", "Crime", "Drama", "Horror", "Sci-Fi", "Thriller"
@@ -9,7 +14,7 @@ const GENRES = [
 
 const manifest = {
   id: "org.custom.flicx.nuvio.curated",
-  version: "3.0.0",
+  version: "3.0.1",
   name: "Flicx Curated (4K + Anime + Thai Sub)",
   description: "หมวดหมู่แนะนำสไตล์ Flicx พร้อมระบบค้นหาและซับไทยสำหรับ Nuvio",
   resources: ["catalog", "stream", "subtitles"],
@@ -45,51 +50,39 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
+// 1. ดึงรายชื่อหนัง/ซีรีส์ และค้นหา
 builder.defineCatalogHandler(async ({ type, id, extra }) => {
   try {
-    if (extra?.search) {
+    let url = `${CINEMETA_BASE}/catalog/${type}/top.json`;
+
+    if (extra && extra.search) {
       const q = encodeURIComponent(extra.search.trim());
-      const { data } = await axios.get(
-        `https://strem.io{type}/top/search=${q}.json`,
-        { timeout: 5000 }
-      );
-      return { metas: data?.metas || [] };
-    }
-
-    if (extra?.genre) {
+      url = `${CINEMETA_BASE}/catalog/${type}/top/search=${q}.json`;
+    } else if (extra && extra.genre) {
       const g = encodeURIComponent(extra.genre);
-      const { data } = await axios.get(
-        `https://strem.io{type}/top/genre=${g}.json`,
-        { timeout: 5000 }
-      );
-      return { metas: data?.metas || [] };
-    }
-
-    let url = `https://strem.io{type}/top.json`;
-
-    if (id === "flicx-oscar-greats") {
-      url = "https://strem.io";
+      url = `${CINEMETA_BASE}/catalog/${type}/top/genre=${g}.json`;
+    } else if (id === "flicx-oscar-greats") {
+      url = `${CINEMETA_BASE}/catalog/movie/imdbRating.json`;
     } else if (id === "flicx-anime-series") {
-      url = "https://strem.io";
+      url = `${CINEMETA_BASE}/catalog/series/top/genre=Animation.json`;
     }
 
-    const { data } = await axios.get(url, { timeout: 5000 });
-    return { metas: data?.metas || [] };
+    const { data } = await axios.get(url, { timeout: 6000 });
+    return { metas: (data && data.metas) ? data.metas : [] };
   } catch (error) {
     console.error("Catalog error:", error.message);
     return { metas: [] };
   }
 });
 
+// 2. ดึงซับไตเติลภาษาไทยอัตโนมัติ
 builder.defineSubtitlesHandler(async ({ type, id }) => {
   try {
     const subType = type === "series" ? "series" : "movie";
-    const { data } = await axios.get(
-      `https://strem.io{subType}/${id}.json`,
-      { timeout: 5000 }
-    );
+    const url = `${OPENSUB_BASE}/subtitles/${subType}/${id}.json`;
+    const { data } = await axios.get(url, { timeout: 6000 });
 
-    const allSubs = data?.subtitles || [];
+    const allSubs = (data && data.subtitles) ? data.subtitles : [];
     const thaiSubs = allSubs
       .filter((s) => s.lang === "tha" || s.lang === "th")
       .map((s, idx) => ({ ...s, id: `flicx-th-${idx}`, lang: "tha" }));
@@ -104,19 +97,19 @@ builder.defineSubtitlesHandler(async ({ type, id }) => {
   }
 });
 
+// แปลง IMDb ID เป็น TMDB ID
 async function getTmdbId(type, imdbId) {
   try {
     const metaType = type === "series" ? "series" : "movie";
-    const { data } = await axios.get(
-      `https://strem.io{metaType}/${imdbId}.json`,
-      { timeout: 4000 }
-    );
-    return data?.meta?.moviedb_id || null;
+    const url = `${CINEMETA_BASE}/meta/${metaType}/${imdbId}.json`;
+    const { data } = await axios.get(url, { timeout: 5000 });
+    return (data && data.meta && data.meta.moviedb_id) ? data.meta.moviedb_id : null;
   } catch {
     return null;
   }
 }
 
+// 3. ดึงสตรีมวิดีโอ
 builder.defineStreamHandler(async ({ type, id }) => {
   const streams = [];
   const [imdbId, season, episode] = id.split(":");
@@ -140,7 +133,7 @@ builder.defineStreamHandler(async ({ type, id }) => {
               notWebReady: false,
               proxyHeaders: {
                 request: {
-                  Referer: "https://vidsrc.xyz",
+                  Referer: `${VIDSRC_BASE}/`,
                   "User-Agent":
                     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
                 }
@@ -155,13 +148,13 @@ builder.defineStreamHandler(async ({ type, id }) => {
 
     const flicxUrl =
       type === "movie"
-        ? `https://fli.cx{imdbId}`
-        : `https://fli.cx{imdbId}/${season}/${episode}`;
+        ? `${FLICX_BASE}/movie/${imdbId}`
+        : `${FLICX_BASE}/tv/${imdbId}/${season}/${episode}`;
 
     const vidsrcUrl =
       type === "movie"
-        ? `https://vidsrc.xyz{imdbId}`
-        : `https://vidsrc.xyz{imdbId}/${season}-${episode}`;
+        ? `${VIDSRC_BASE}/embed/movie/${imdbId}`
+        : `${VIDSRC_BASE}/embed/tv/${imdbId}/${season}-${episode}`;
 
     streams.push(
       {
@@ -188,7 +181,7 @@ const addonInterface = builder.getInterface();
 app.get("/", (req, res) => {
   res.send(`
     <div style="font-family: sans-serif; padding: 2rem; text-align: center;">
-      <h2>✅ Flicx Curated Addon (v3.0.0) พร้อมใช้งาน</h2>
+      <h2>✅ Flicx Curated Addon (v3.0.1) พร้อมใช้งาน</h2>
       <p>คัดลอกลิงก์ด้านล่างไปวางใน <b>Nuvio → Settings → Addons</b>:</p>
       <code style="background: #f4f4f4; padding: 10px 15px; border-radius: 6px; display: inline-block; margin-top: 10px;">
         https://${req.headers.host}/manifest.json
