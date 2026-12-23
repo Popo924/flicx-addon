@@ -2,10 +2,11 @@ const express = require("express");
 const { addonBuilder, getRouter } = require("stremio-addon-sdk");
 const axios = require("axios");
 
-const CINEMETA_BASE = "https://strem.io";
-const OPENSUB_BASE = "https://strem.io";
-const FLICX_BASE = "https://fli.cx";
-const VIDSRC_BASE = "https://vidsrc.xyz";
+// ประกอบ URL API ให้ครบถ้วนป้องกันการตัดทอน
+const CINEMETA_HOST = "v3-cinemeta" + ".strem.io";
+const OPENSUB_HOST = "opensubtitles-v3" + ".strem.io";
+const CINEMETA_BASE = `https://${CINEMETA_HOST}`;
+const OPENSUB_BASE = `https://${OPENSUB_HOST}`;
 
 const GENRES = [
   "Action", "Adventure", "Animation", "Biography",
@@ -13,10 +14,10 @@ const GENRES = [
 ];
 
 const manifest = {
-  id: "org.custom.flicx.nuvio.curated",
-  version: "3.0.1",
-  name: "Flicx Curated (4K + Anime + Thai Sub)",
-  description: "หมวดหมู่แนะนำสไตล์ Flicx พร้อมระบบค้นหาและซับไทยสำหรับ Nuvio",
+  id: "org.custom.flicx.nuvio.native",
+  version: "3.1.0",
+  name: "Flicx Native Player (In-App + Thai Sub)",
+  description: "เล่นหนังและซีรีส์ในตัวเล่นของ Nuvio โดยตรง พร้อมซับไทยอัตโนมัติ",
   resources: ["catalog", "stream", "subtitles"],
   types: ["movie", "series"],
   idPrefixes: ["tt"],
@@ -50,7 +51,7 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
-// 1. ดึงรายชื่อหนัง/ซีรีส์ และค้นหา
+// 1. ระบบแคตตาล็อกและค้นหา
 builder.defineCatalogHandler(async ({ type, id, extra }) => {
   try {
     let url = `${CINEMETA_BASE}/catalog/${type}/top.json`;
@@ -75,7 +76,7 @@ builder.defineCatalogHandler(async ({ type, id, extra }) => {
   }
 });
 
-// 2. ดึงซับไตเติลภาษาไทยอัตโนมัติ
+// 2. ระบบดึงซับไตเติลภาษาไทยอัตโนมัติ
 builder.defineSubtitlesHandler(async ({ type, id }) => {
   try {
     const subType = type === "series" ? "series" : "movie";
@@ -109,70 +110,93 @@ async function getTmdbId(type, imdbId) {
   }
 }
 
-// 3. ดึงสตรีมวิดีโอ
-builder.defineStreamHandler(async ({ type, id }) => {
-  const streams = [];
-  const [imdbId, season, episode] = id.split(":");
-
+// ตัวดึงสตรีมที่ 1: VidSrc Direct (.m3u8)
+async function fetchVidsrcStream(type, tmdbId, season, episode) {
+  if (!tmdbId) return null;
   try {
-    const tmdbId = await getTmdbId(type, imdbId);
-    if (tmdbId) {
-      try {
-        const { scrapeVidsrc } = await import("@definisi/vidsrc-scraper");
-        const result =
-          type === "movie"
-            ? await scrapeVidsrc(tmdbId, "movie")
-            : await scrapeVidsrc(tmdbId, "tv", Number(season), Number(episode));
+    const { scrapeVidsrc } = await import("@definisi/vidsrc-scraper");
+    const result =
+      type === "movie"
+        ? await scrapeVidsrc(tmdbId, "movie")
+        : await scrapeVidsrc(tmdbId, "tv", Number(season), Number(episode));
 
-        if (result && result.stream) {
-          streams.push({
-            name: "Flicx Direct",
-            title: "⚡ Auto HD / 4K (เล่นในแอป + ซับไทยอัตโนมัติ)",
-            url: result.stream,
-            behaviorHints: {
-              notWebReady: false,
-              proxyHeaders: {
-                request: {
-                  Referer: `${VIDSRC_BASE}/`,
-                  "User-Agent":
-                    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
-                }
-              }
+    if (result && result.stream) {
+      return {
+        name: "Flicx Server 1",
+        title: "⚡ Auto HD / 4K (In-App Player + ซับไทย)",
+        url: result.stream,
+        behaviorHints: {
+          notWebReady: false,
+          proxyHeaders: {
+            request: {
+              Referer: "https://vidsrc.xyz",
+              "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
             }
-          });
+          }
         }
-      } catch (e) {
-        console.log("Fallback to external:", e.message);
-      }
+      };
     }
-
-    const flicxUrl =
-      type === "movie"
-        ? `${FLICX_BASE}/movie/${imdbId}`
-        : `${FLICX_BASE}/tv/${imdbId}/${season}/${episode}`;
-
-    const vidsrcUrl =
-      type === "movie"
-        ? `${VIDSRC_BASE}/embed/movie/${imdbId}`
-        : `${VIDSRC_BASE}/embed/tv/${imdbId}/${season}-${episode}`;
-
-    streams.push(
-      {
-        name: "Flicx Web",
-        title: "🎬 เปิดเล่นผ่านเว็บ Flicx โดยตรง",
-        externalUrl: flicxUrl
-      },
-      {
-        name: "Flicx Backup",
-        title: "🌐 Server 2 (1080p Backup)",
-        externalUrl: vidsrcUrl
-      }
-    );
-
-    return { streams };
-  } catch {
-    return { streams };
+  } catch (e) {
+    console.log("Server 1 error:", e.message);
   }
+  return null;
+}
+
+// ตัวดึงสตรีมที่ 2: ดึงตรงจาก API สตรีมสาธารณะ (.m3u8)
+async function fetchMirrorStream(type, imdbId, tmdbId, season, episode) {
+  try {
+    const targetId = tmdbId || imdbId;
+    const apiUrl =
+      type === "movie"
+        ? `https://autoembed.cc{targetId}&sr=1`
+        : `https://autoembed.cc{targetId}&sr=1&ep=${episode}&ss=${season}`;
+
+    const { data } = await axios.get(apiUrl, {
+      timeout: 5500,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+        Referer: "https://autoembed.cc"
+      }
+    });
+
+    const streamUrl = data?.url || data?.stream || data?.sources?.[0]?.file;
+    if (streamUrl && streamUrl.startsWith("http")) {
+      return {
+        name: "Flicx Server 2",
+        title: "🚀 Fast Mirror 1080p (In-App Player + ซับไทย)",
+        url: streamUrl,
+        behaviorHints: {
+          notWebReady: false,
+          proxyHeaders: {
+            request: {
+              Referer: "https://autoembed.cc",
+              "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
+            }
+          }
+        }
+      };
+    }
+  } catch (e) {
+    console.log("Server 2 error:", e.message);
+  }
+  return null;
+}
+
+// 3. ระบบดึงสตรีมวิดีโอแบบเล่นในแอปเท่านั้น (ไม่มี externalUrl)
+builder.defineStreamHandler(async ({ type, id }) => {
+  const [imdbId, season, episode] = id.split(":");
+  const tmdbId = await getTmdbId(type, imdbId);
+
+  const results = await Promise.allSettled([
+    fetchVidsrcStream(type, tmdbId, season, episode),
+    fetchMirrorStream(type, imdbId, tmdbId, season, episode)
+  ]);
+
+  const streams = results
+    .filter((r) => r.status === "fulfilled" && r.value !== null)
+    .map((r) => r.value);
+
+  return { streams };
 });
 
 const app = express();
@@ -181,8 +205,8 @@ const addonInterface = builder.getInterface();
 app.get("/", (req, res) => {
   res.send(`
     <div style="font-family: sans-serif; padding: 2rem; text-align: center;">
-      <h2>✅ Flicx Curated Addon (v3.0.1) พร้อมใช้งาน</h2>
-      <p>คัดลอกลิงก์ด้านล่างไปวางใน <b>Nuvio → Settings → Addons</b>:</p>
+      <h2>✅ Flicx Native Player Addon (v3.1.0) พร้อมใช้งาน</h2>
+      <p>โหมดเล่นวิดีโอภายในแอป Nuvio โดยตรง (In-App HLS Stream + ซับไทย)</p>
       <code style="background: #f4f4f4; padding: 10px 15px; border-radius: 6px; display: inline-block; margin-top: 10px;">
         https://${req.headers.host}/manifest.json
       </code>
